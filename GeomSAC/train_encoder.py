@@ -1,12 +1,3 @@
-"""Standalone pre-training pipeline for the Geom-SAC hybrid GATv2 + GIN encoder.
-
-Pre-trains :class:`GraphEncoder` on 2D drug-likeness, 3D MMFF94 geometric
-properties, and optional target bioactivity labels using the exact 17-node /
-4-edge featurization shared with :class:`MolecularGraphEnv`. The best encoder
-weights are saved so :mod:`main` can load them to produce stationary graph state
-embeddings for the Multi-Discrete SAC agent.
-"""
-
 import argparse
 import csv
 import os
