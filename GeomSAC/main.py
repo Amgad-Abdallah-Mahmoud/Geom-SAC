@@ -1,3 +1,11 @@
+"""Main reinforcement learning training entry point for Geom-SAC.
+
+Loads a pre-trained hybrid GATv2 + GIN :class:`GraphEncoder` once (or
+automatically runs :func:`train_graph_encoder` if no checkpoint exists),
+freezes it for stationary state encoding, and trains a persistent
+:class:`SoftActorCriticAgent` across episodes on :class:`MolecularGraphEnv`.
+"""
+
 import argparse
 import os
 
@@ -33,6 +41,37 @@ def run_training(
     log_interval=10,
     seed=42,
 ):
+    """Run the end-to-end Geom-SAC reinforcement learning training loop.
+
+    Supports all three experimental tasks from Section IV of the paper:
+    - Task (a) *De novo* generation: set ``init_smiles=None`` and ``ref_smiles=None``.
+    - Task (b) Scaffold optimization: set ``init_smiles`` (e.g. ``"c1ccccc1"``)
+      and ``ref_smiles=None``.
+    - Task (c) Activity/similarity-guided lead optimization: set both
+      ``init_smiles`` and ``ref_smiles`` with ``target_sim``.
+
+    Args:
+        n_episodes (int): Total number of training episodes (horizon :math:`M`).
+        init_smiles (str | None): Starting molecule SMILES or ``None`` for de novo mode.
+        ref_smiles (str | None): Optional reference active compound SMILES.
+        target_sim (float): Target Morgan Tanimoto similarity when ``ref_smiles`` is set.
+        max_atom (int): Maximum allowed heavy atoms per molecule.
+        max_action (int): Maximum modification steps per episode.
+        chkpt_dir (str): Directory for loading the encoder and saving agent checkpoints.
+        encoder_name (str): Pre-trained encoder checkpoint filename.
+        pretrain_encoder_if_missing (bool): If ``True``, automatically pre-trains
+            :class:`GraphEncoder` when no saved checkpoint is found.
+        log_interval (int): Episode interval for printing rolling metrics.
+        seed (int): Random seed for NumPy and PyTorch.
+
+    Returns:
+        dict[str, list]: Training summary containing ``scores``, ``mols``, ``top``
+        (unique molecules with ``QED > 0.79``), ``actor_loss``, and ``critic_loss``.
+
+    Raises:
+        FileNotFoundError: If ``pretrain_encoder_if_missing`` is ``False`` and the
+            encoder checkpoint file does not exist.
+    """
     np.random.seed(seed)
     torch.manual_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -80,6 +119,7 @@ def run_training(
             "Run `python train_encoder.py` first."
         )
 
+    # Freeze encoder weights so state embeddings remain stationary across replay transitions
     graph_encoder.eval()
     for param in graph_encoder.parameters():
         param.requires_grad_(False)
@@ -123,6 +163,7 @@ def run_training(
             with torch.no_grad():
                 next_state = graph_encoder(next_obs.to(device))
 
+            # Store executed discrete action (encoded as one-hot) and perform one SAC update
             agent.remember(state, actions[0], reward, next_state, done)
             metrics = agent.train()
             if metrics is not None:
@@ -138,6 +179,7 @@ def run_training(
         actor_loss_history.append(mean_ep_ac)
         critic_loss_history.append(mean_ep_q)
 
+        # Record terminal molecule SMILES and collect unique high-QED candidates (> 0.79)
         try:
             final_mol = env.get_final_mol()
             final_smi = Chem.MolToSmiles(final_mol, isomericSmiles=True, canonical=True)
@@ -154,6 +196,7 @@ def run_training(
             final_qed = 0.0
         qeds.append(final_qed)
 
+        # Persist agent checkpoints when the 50-episode rolling return hits a new high
         running_avg = float(np.mean(scores[-50:]))
         avg_qed = float(np.mean(qeds[-50:]))
         if len(scores) >= 10 and running_avg > best_avg_score:
@@ -183,6 +226,11 @@ def run_training(
 
 
 def parse_args():
+    """Parse CLI arguments for Geom-SAC reinforcement learning training.
+
+    Returns:
+        argparse.Namespace: Parsed training hyperparameters and task options.
+    """
     parser = argparse.ArgumentParser(
         description="Train the Geom-SAC agent for 3D molecular generation / lead optimization."
     )

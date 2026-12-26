@@ -1,3 +1,12 @@
+"""Standalone pre-training pipeline for the Geom-SAC hybrid GATv2 + GIN encoder.
+
+Pre-trains :class:`GraphEncoder` on 2D drug-likeness, 3D MMFF94 geometric
+properties, and optional target bioactivity labels using the exact 17-node /
+4-edge featurization shared with :class:`MolecularGraphEnv`. The best encoder
+weights are saved so :mod:`main` can load them to produce stationary graph state
+embeddings for the Multi-Discrete SAC agent.
+"""
+
 import argparse
 import csv
 import os
@@ -87,13 +96,20 @@ BUILTIN_DRUG_SMILES = [
 
 
 class EncoderPropertyPredictor(nn.Module):
-    """
-    Supervised / self-supervised pre-training wrapper around GraphEncoder.
-    Predicts molecular & 3D geometric properties from h_G = GraphEncoder(G).
-    After training, only `self.encoder`'s state_dict is saved for the RL agent.
+    """Multi-task pre-training wrapper around :class:`GraphEncoder`.
+
+    Attaches a lightweight 2-layer MLP regression head on top of the graph
+    embedding :math:`h_G` to predict molecular & 3D geometric properties. After
+    training, the head is discarded and only ``self.encoder`` is saved for RL.
     """
 
     def __init__(self, encoder: GraphEncoder, out_dim: int):
+        """Initialize the encoder wrapper and property-prediction head.
+
+        Args:
+            encoder (GraphEncoder): Hybrid GATv2 + GIN molecular graph encoder.
+            out_dim (int): Number of regression targets per molecule.
+        """
         super().__init__()
         self.encoder = encoder
         self.head = nn.Sequential(
@@ -103,15 +119,35 @@ class EncoderPropertyPredictor(nn.Module):
         )
 
     def forward(self, data):
+        """Compute property predictions and latent graph embeddings for a batch.
+
+        Args:
+            data (torch_geometric.data.Batch | Data): Batched molecular graphs.
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: ``(pred, h_g)`` of shapes
+            ``[B, out_dim]`` and ``[B, dim_h]``.
+        """
         h_g = self.encoder(data)
         pred = self.head(h_g)
         return pred, h_g
 
 
 def compute_molecular_targets(mol, custom_target=None):
-    """
-    Compute 2D drug-likeness + 3D MMFF94 geometric targets for a molecule:
-    [QED, tanh(LogP/5), TPSA/150, MMFF94_3D_valid, Rg_3D/5] (+ optional custom_target).
+    """Compute 2D drug-likeness and 3D MMFF94 geometric regression targets.
+
+    Targets per molecule are:
+    ``[QED, tanh(LogP / 5), min(TPSA / 150, 2.0), MMFF94_3D_valid, min(Rg_3D / 5, 2.0)]``
+    optionally extended with a user-supplied bioactivity value ``custom_target``.
+
+    Args:
+        mol (Chem.Mol): Sanitized RDKit molecule.
+        custom_target (float | None): Optional supervised bioactivity label
+            (e.g., pIC50 or activity) for implicit target learning.
+
+    Returns:
+        tuple[list[float], torch.Tensor | None]: ``(targets, pos)`` where ``pos``
+        holds the MMFF94 heavy-atom 3D coordinates (or ``None`` if 3D failed).
     """
     qed_val = float(QED.qed(mol))
     logp_norm = float(np.tanh(Crippen.MolLogP(mol) / 5.0))
@@ -120,6 +156,7 @@ def compute_molecular_targets(mol, custom_target=None):
     mmff_ok, pos = check_mmff94_3d(mol)
     mmff_flag = 1.0 if mmff_ok else 0.0
     if pos is not None and pos.size(0) > 1:
+        # 3D radius of gyration captures spatial compactness of the conformer
         centroid = pos.mean(dim=0, keepdim=True)
         rg = float(torch.sqrt(((pos - centroid) ** 2).sum(dim=-1).mean()).item())
         rg_norm = min(rg / 5.0, 2.0)
@@ -133,7 +170,20 @@ def compute_molecular_targets(mol, custom_target=None):
 
 
 def load_smiles_records(data_path=None, smiles_col="smiles", target_col=None, max_mols=2000):
-    """Load (smiles, optional_target) pairs from CSV/SMI/TXT or fall back to built-in corpus."""
+    """Load ``(smiles, optional_target)`` pairs from disk or the built-in corpus.
+
+    Supports ``.csv``, ``.tsv``, and whitespace-delimited ``.smi``/``.txt`` files.
+    Falls back to :data:`BUILTIN_DRUG_SMILES` when ``data_path`` is omitted.
+
+    Args:
+        data_path (str | None): Path to a molecule dataset file.
+        smiles_col (str): Column header for SMILES strings in CSV/TSV files.
+        target_col (str | None): Optional target bioactivity column name.
+        max_mols (int): Upper bound on the number of records read from file.
+
+    Returns:
+        list[tuple[str, float | None]]: List of ``(smiles, target)`` tuples.
+    """
     records = []
     if data_path is not None and os.path.isfile(data_path):
         ext = os.path.splitext(data_path)[1].lower()
@@ -142,7 +192,9 @@ def load_smiles_records(data_path=None, smiles_col="smiles", target_col=None, ma
             with open(data_path, "r", encoding="utf-8") as f:
                 reader = csv.DictReader(f, delimiter=delimiter)
                 field_map = {k.lower().strip(): k for k in (reader.fieldnames or [])}
-                s_key = field_map.get(smiles_col.lower(), reader.fieldnames[0] if reader.fieldnames else None)
+                s_key = field_map.get(
+                    smiles_col.lower(), reader.fieldnames[0] if reader.fieldnames else None
+                )
                 t_key = field_map.get(target_col.lower()) if target_col else None
                 for row in reader:
                     smi = row.get(s_key, "").strip() if s_key else ""
@@ -185,9 +237,23 @@ def build_encoder_dataset(
     num_env_samples=160,
     seed=42,
 ):
-    """
-    Build a PyG Data dataset using the exact `mol_to_pyg_data` featurization
-    shared with `MolecularGraphEnv.get_observation()`.
+    """Build a deduplicated PyG dataset aligned with :class:`MolecularGraphEnv`.
+
+    Filters molecules to ``allowed_atoms``, computes 2D/3D regression targets,
+    featurizes via :func:`mol_to_pyg_data`, and optionally augments the dataset
+    with intermediate molecular graphs sampled from random MDP rollouts so the
+    encoder generalizes across both partial growing scaffolds and complete drugs.
+
+    Args:
+        records (list[tuple[str, float | None]]): Input ``(smiles, target)`` pairs.
+        allowed_atoms (list[str] | None): Permitted element vocabulary.
+        augment_env_trajectories (bool): Whether to sample additional intermediate
+            MDP states when no custom bioactivity label is required.
+        num_env_samples (int): Target number of unique intermediate MDP states to add.
+        seed (int): Random seed for trajectory sampling.
+
+    Returns:
+        list[torch_geometric.data.Data]: Featurized graphs with target tensor ``data.y``.
     """
     if allowed_atoms is None:
         allowed_atoms = list(DEFAULT_ALLOWED_ATOMS)
@@ -204,6 +270,7 @@ def build_encoder_dataset(
         mol = Chem.MolFromSmiles(smi)
         if mol is None or mol.GetNumAtoms() == 0:
             continue
+        # Ensure atom feature schema matches MolecularGraphEnv's allowed_atoms
         if any(atom.GetSymbol() not in allowed_set for atom in mol.GetAtoms()):
             continue
         can_smi = Chem.MolToSmiles(mol, isomericSmiles=True, canonical=True)
@@ -293,9 +360,35 @@ def train_graph_encoder(
     device=None,
     verbose=True,
 ):
-    """
-    Train `GraphEncoder` on molecular & 3D geometric property prediction and save
-    its trained weights to `chkpt_dir/encoder_name` for encoding RL states in Geom-SAC.
+    """Pre-train :class:`GraphEncoder` and save its best validation checkpoint.
+
+    Optimizes MSE over 2D/3D molecular properties (plus an optional bioactivity
+    target) combined with a mild per-dimension variance floor on :math:`h_G` to
+    prevent ReLU representation collapse.
+
+    Args:
+        data_path (str | None): Optional CSV/TSV/SMI dataset path.
+        smiles_col (str): SMILES column name for CSV/TSV files.
+        target_col (str | None): Optional target activity column name.
+        chkpt_dir (str): Destination checkpoint directory.
+        encoder_name (str): Encoder checkpoint filename.
+        dim_h (int): Graph embedding dimension (Table 2: ``128``).
+        heads (int): Number of GATv2 attention heads (Table 2: ``8``).
+        n_layers (int): Number of layers inside GATv2 and GIN blocks.
+        epochs (int): Number of training epochs.
+        batch_size (int): PyG mini-batch size.
+        lr (float): Initial Adam learning rate.
+        num_env_samples (int): Number of intermediate MDP trajectory graphs to sample.
+        seed (int): Random seed for reproducibility.
+        device (torch.device | None): Compute device (defaults to CUDA if available).
+        verbose (bool): Whether to print training progress logs.
+
+    Returns:
+        tuple[GraphEncoder, dict[str, list[float]]]: Best trained ``GraphEncoder``
+        in ``eval()`` mode and loss history dictionary (``train_loss``, ``val_loss``).
+
+    Raises:
+        RuntimeError: If fewer than 4 valid molecules remain after filtering.
     """
     random.seed(seed)
     np.random.seed(seed)
@@ -319,6 +412,7 @@ def train_graph_encoder(
     if len(dataset) < 4:
         raise RuntimeError(f"Insufficient valid molecules ({len(dataset)}) to train GraphEncoder.")
 
+    # Split 85% train / 15% validation
     random.shuffle(dataset)
     val_size = max(2, int(0.15 * len(dataset)))
     train_data = dataset[val_size:]
@@ -365,7 +459,7 @@ def train_graph_encoder(
             pred, h_g = model(batch)
             reg_loss = F.mse_loss(pred, batch.y)
 
-            # Variance floor prevents ReLU representation collapse across dimensions
+            # Variance floor prevents ReLU representation collapse across embedding dimensions
             if h_g.size(0) > 1:
                 std_per_dim = torch.sqrt(h_g.var(dim=0, unbiased=False) + 1e-4)
                 var_reg = F.relu(0.1 - std_per_dim).mean()
@@ -383,6 +477,7 @@ def train_graph_encoder(
 
         avg_train_loss = total_train_loss / max(1, n_train)
 
+        # Validation pass (MSE on property predictions only)
         model.eval()
         total_val_loss = 0.0
         n_val = 0
@@ -400,6 +495,7 @@ def train_graph_encoder(
         history["train_loss"].append(avg_train_loss)
         history["val_loss"].append(avg_val_loss)
 
+        # Save pure GraphEncoder state_dict whenever validation error reaches a new best
         if avg_val_loss <= best_val_loss:
             best_val_loss = avg_val_loss
             encoder.save_checkpoint()
@@ -412,6 +508,7 @@ def train_graph_encoder(
                 flush=True,
             )
 
+    # Reload best-performing weights before returning to caller
     encoder.load_checkpoint(map_location=device)
     encoder.eval()
     if verbose:
@@ -420,6 +517,11 @@ def train_graph_encoder(
 
 
 def parse_args():
+    """Parse CLI arguments for standalone ``GraphEncoder`` pre-training.
+
+    Returns:
+        argparse.Namespace: Parsed command-line configuration options.
+    """
     parser = argparse.ArgumentParser(
         description="Pre-train the Geom-SAC hybrid GATv2+GIN GraphEncoder for molecular state encoding."
     )

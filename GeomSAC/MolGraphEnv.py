@@ -1,3 +1,13 @@
+"""Molecular Graph Markov Decision Process (MDP) environment for Geom-SAC.
+
+Implements the Gymnasium-compatible molecular generation and lead-optimization
+environment described in Section III-A of the *IEEE Access* paper, supporting:
+- Multi-discrete graph modification actions ``(a0, a1, a2, a3, a4)``.
+- Strict RDKit valency, chemical sanitization, and 3D MMFF94 embeddability checks.
+- QED reward shaping (Eq. 3) and optional radius-2 Morgan Tanimoto similarity
+  biasing toward a reference active compound.
+"""
+
 import copy
 from abc import ABC
 
@@ -27,6 +37,16 @@ except ImportError:
 
 
 class MolecularGraphEnv(gym.Env, ABC):
+    """Gymnasium MDP environment for 3D-valid molecular graph generation & optimization.
+
+    Action space is a 5-tuple ``MultiDiscrete([|A|, max_atom, max_atom, |B|, 4])``:
+    - ``a0``: Atom type index from ``allowed_atoms``.
+    - ``a1``, ``a2``: Atom node indices in ``[0, max_atom - 1]``.
+    - ``a3``: Bond type index (SINGLE, DOUBLE, TRIPLE, AROMATIC).
+    - ``a4``: Graph operation (0: add bond/atom, 1: alter bond, 2: remove bond,
+      3: connect fragments heuristic).
+    """
+
     metadata = {"render_modes": ["human"]}
 
     def __init__(
@@ -42,6 +62,29 @@ class MolecularGraphEnv(gym.Env, ABC):
         max_invalid_ratio=0.4,
         max_worse_steps=6,
     ):
+        """Initialize the molecular graph environment.
+
+        Args:
+            mol_g (str | Chem.Mol | None): Starting molecule as SMILES or RDKit
+                ``Mol`` for scaffold/lead optimization, or ``None`` for *de novo*
+                generation from a random 2-atom seed (Task a).
+            max_atom (int): Maximum heavy-atom limit per molecule.
+            reward_type (str): Primary optimization objective (``"qed"``).
+            min_action (int): Minimum steps before max-atom termination triggers.
+            max_action (int): Maximum steps per episode.
+            allowed_atoms (list[str] | None): Permitted element symbols (defaults
+                to :data:`DEFAULT_ALLOWED_ATOMS`).
+            reference_mol (str | Chem.Mol | None): Optional active reference
+                molecule for similarity-guided lead optimization (Task c).
+            target_sim (float | None): Desired Morgan Tanimoto similarity in ``(0, 1]``.
+            max_invalid_ratio (float): Fraction of ``max_action`` invalid actions
+                that triggers early termination (Algorithm 1 Line 7).
+            max_worse_steps (int): Consecutive QED-worsening valid steps before
+                early-stopping the trajectory and retaining the best evolved molecule.
+
+        Raises:
+            ValueError: If ``mol_g`` is an unparseable SMILES or unsupported type.
+        """
         super().__init__()
         if allowed_atoms is None:
             allowed_atoms = list(DEFAULT_ALLOWED_ATOMS)
@@ -57,6 +100,7 @@ class MolecularGraphEnv(gym.Env, ABC):
         self.max_invalid_ratio = float(max_invalid_ratio)
         self.max_worse_steps = int(max_worse_steps)
 
+        # Preserve an immutable template of the initial molecule so reset() restores cleanly
         if mol_g is None:
             self._init_mol_template = None
         elif isinstance(mol_g, str):
@@ -74,6 +118,7 @@ class MolecularGraphEnv(gym.Env, ABC):
         self.reference_mol = copy.deepcopy(reference_mol) if reference_mol is not None else None
         self.target_sim = float(target_sim) if target_sim is not None else None
 
+        # Precompute reference radius-2 Morgan fingerprint once for fast step evaluations
         self._fp_gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
         self._ref_fp = (
             self._fp_gen.GetFingerprint(self.reference_mol)
@@ -114,6 +159,15 @@ class MolecularGraphEnv(gym.Env, ABC):
         self.best_mol = copy.deepcopy(self.mol_g)
 
     def _build_initial_mol(self):
+        """Construct a fresh starting ``Chem.RWMol`` for a new episode.
+
+        If ``_init_mol_template`` is set, returns a sanitized deep copy of it;
+        otherwise creates a 2-atom seed consisting of a carbon bonded to a random
+        MMFF94-compatible atom (Section IV-a).
+
+        Returns:
+            Chem.RWMol: Initialized editable molecule.
+        """
         if self._init_mol_template is not None:
             mol = Chem.RWMol(copy.deepcopy(self._init_mol_template))
             mol.UpdatePropertyCache(strict=False)
@@ -139,6 +193,14 @@ class MolecularGraphEnv(gym.Env, ABC):
         return mol
 
     def _canonical_smiles(self, mol):
+        """Return canonical isomeric SMILES for a valid molecule, or ``""`` if invalid.
+
+        Args:
+            mol (Chem.Mol): Molecule to canonicalize.
+
+        Returns:
+            str: Canonical SMILES string or empty string on sanitization failure.
+        """
         try:
             m = convert_radical_electrons_to_hydrogens(mol)
             if Chem.SanitizeMol(m, catchErrors=True) != Chem.SanitizeFlags.SANITIZE_NONE:
@@ -148,6 +210,14 @@ class MolecularGraphEnv(gym.Env, ABC):
             return ""
 
     def _safe_qed(self, mol):
+        """Compute RDKit QED safely, returning ``0.0`` if sanitization fails.
+
+        Args:
+            mol (Chem.Mol): Molecule to score.
+
+        Returns:
+            float: Quantitative Estimate of Drug-likeness in ``[0.0, 1.0]``.
+        """
         try:
             m = convert_radical_electrons_to_hydrogens(mol)
             if Chem.SanitizeMol(m, catchErrors=True) != Chem.SanitizeFlags.SANITIZE_NONE:
@@ -157,6 +227,16 @@ class MolecularGraphEnv(gym.Env, ABC):
             return 0.0
 
     def reset(self, frame_work="pyg", seed=None, options=None):
+        """Reset the environment to its initial molecule and clear episode counters.
+
+        Args:
+            frame_work (str): Graph framework format (``"pyg"`` or ``"dgl"``).
+            seed (int | None): Optional NumPy RNG seed.
+            options (dict | None): Unused Gymnasium options placeholder.
+
+        Returns:
+            torch_geometric.data.Data | dgl.DGLGraph: Initial graph observation.
+        """
         if seed is not None:
             np.random.seed(seed)
 
@@ -168,6 +248,7 @@ class MolecularGraphEnv(gym.Env, ABC):
         self.reward_step = 0.0
         self.stop = False
 
+        # Cache initial 3D coordinates and baseline QED for trajectory tracking
         _, pos = check_mmff94_3d(self.mol_g)
         self._cached_pos = pos
         self.init_qed = self._safe_qed(self.mol_g)
@@ -179,6 +260,19 @@ class MolecularGraphEnv(gym.Env, ABC):
         return self.get_observation(frame_work=frame_work)
 
     def step(self, action):
+        """Execute one multi-discrete graph modification step and return the MDP transition.
+
+        Maps out-of-range node indices to legal indices with a penalty, validates
+        valency, sanitization, connectivity, and 3D MMFF94 convergence before
+        accepting or rolling back the edit, computes the Markovian step reward
+        (plus terminal reward when done), and returns the next graph observation.
+
+        Args:
+            action (Sequence[int]): 5-element multi-discrete action ``[a0, a1, a2, a3, a4]``.
+
+        Returns:
+            tuple[Data, float, bool, dict]: ``(observation, reward, done, info)``.
+        """
         info = {}
         mol_old = copy.deepcopy(self.mol_g)
         old_pos = self._cached_pos
@@ -196,9 +290,10 @@ class MolecularGraphEnv(gym.Env, ABC):
         a3 = int(action[3])
         a4 = int(action[4])
 
+        # Apply the selected molecular graph operation (Section III-A.3-6)
         try:
             if a4 == 0:
-                # Section III-A.3: Adding a bond (or attaching newly added atom a0)
+                # Section III-A.3: Adding a bond (ring closure) or attaching new atom a0
                 if a1 < old_n and a2 < old_n and a1 != a2:
                     if self.mol_g.GetBondBetweenAtoms(a1, a2) is None:
                         self._add_bond(action, a1, a2)
@@ -215,6 +310,7 @@ class MolecularGraphEnv(gym.Env, ABC):
                     self._add_atom(a0)
                     self._add_bond(action, anchor, old_n)
                 else:
+                    # Remap illegal index pairs to a valid attachment or bond addition
                     illegal_mapped = True
                     if old_n < self.max_atom and old_n >= 1:
                         anchor = a1 % old_n
@@ -240,7 +336,7 @@ class MolecularGraphEnv(gym.Env, ABC):
                     self._alter_bond(action, node_1, node_2)
 
             elif a4 == 2:
-                # Section III-A.5: Removing a bond
+                # Section III-A.5: Removing a bond and pruning any detached degree-0 atom
                 if a1 < old_n and a2 < old_n and a1 != a2:
                     node_1, node_2 = a1, a2
                 else:
@@ -290,7 +386,7 @@ class MolecularGraphEnv(gym.Env, ABC):
         if valency_ok and chem_valid_ok and no_isolated and conn_ok and stereo_ok:
             new_smiles = self._canonical_smiles(self.mol_g)
             if new_smiles == "" or new_smiles == old_smiles:
-                # Action resulted in no structural change
+                # Action resulted in no structural change (no-op)
                 self.mol_g = mol_old
                 self._cached_pos = old_pos
                 self.invalid_actions += 1
@@ -405,11 +501,26 @@ class MolecularGraphEnv(gym.Env, ABC):
         return ob, reward, done, info
 
     def _add_atom(self, atom_id):
+        """Append a new atom of type ``possible_atom_types[atom_id]`` to ``self.mol_g``.
+
+        Args:
+            atom_id (int): Index into ``self.possible_atom_types``.
+        """
         atom_symbol = str(self.possible_atom_types[int(atom_id)])
         self.mol_g = Chem.RWMol(self.mol_g)
         self.mol_g.AddAtom(Chem.Atom(atom_symbol))
 
     def _add_bond(self, action, node_id_1, node_id_2):
+        """Add a new covalent bond between two distinct atoms if none already exists.
+
+        Args:
+            action (Sequence[int]): Multi-discrete action whose index ``3`` selects bond order.
+            node_id_1 (int): First atom index.
+            node_id_2 (int): Second atom index.
+
+        Returns:
+            bool: ``True`` if a bond was added, ``False`` if identical atoms or bond exists.
+        """
         if int(node_id_1) == int(node_id_2):
             return False
         bond_type = self.possible_bond_types[int(action[3])]
@@ -420,6 +531,16 @@ class MolecularGraphEnv(gym.Env, ABC):
         return True
 
     def _alter_bond(self, action, node_id_1, node_id_2):
+        """Modify an existing bond's order, or create a new bond if none exists.
+
+        Args:
+            action (Sequence[int]): Multi-discrete action whose index ``3`` selects bond order.
+            node_id_1 (int): First atom index.
+            node_id_2 (int): Second atom index.
+
+        Returns:
+            bool: ``True`` if the bond was updated/created, ``False`` for self-loops.
+        """
         if int(node_id_1) == int(node_id_2):
             return False
         bond_type = self.possible_bond_types[int(action[3])]
@@ -431,6 +552,15 @@ class MolecularGraphEnv(gym.Env, ABC):
         return True
 
     def _remove_bond(self, node_id_1, node_id_2):
+        """Remove an existing bond between two atoms if present.
+
+        Args:
+            node_id_1 (int): First atom index.
+            node_id_2 (int): Second atom index.
+
+        Returns:
+            bool: ``True`` if an existing bond was removed, ``False`` otherwise.
+        """
         if int(node_id_1) == int(node_id_2):
             return False
         bond = self.mol_g.GetBondBetweenAtoms(int(node_id_1), int(node_id_2))
@@ -440,9 +570,10 @@ class MolecularGraphEnv(gym.Env, ABC):
         return False
 
     def _prune_isolated_atoms(self):
-        """Remove degree-0 isolated single atoms when main graph still has bonded atoms."""
+        """Remove degree-0 isolated single atoms when the main graph still has bonded atoms."""
         if self.mol_g.GetNumAtoms() <= 1:
             return
+        # Remove from highest index downward so lower atom indices remain stable
         isolated = sorted(
             [a.GetIdx() for a in self.mol_g.GetAtoms() if a.GetDegree() == 0],
             reverse=True,
@@ -454,9 +585,15 @@ class MolecularGraphEnv(gym.Env, ABC):
             self.mol_g = rw
 
     def _connect_mol_frags(self):
-        """
-        Connect isolated fragments at open-valence sites to form a single valid,
-        MMFF94-embeddable molecule with maximum QED (Section III-A.6).
+        """Connect disconnected fragments at open-valence sites to maximize QED and 3D validity.
+
+        Implements the heuristic linking action described in Section III-A.6 of
+        the paper. Chemically valid candidate bonds are first ranked by QED and
+        then filtered for 3D MMFF94 convergence in descending QED order.
+
+        Returns:
+            Chem.RWMol: Single connected, sanitized molecule (or largest fragment
+            fallback if no open-valence bond is chemically feasible).
         """
         pt = Chem.GetPeriodicTable()
         cur_mol = Chem.RWMol(copy.deepcopy(self.mol_g))
@@ -490,6 +627,7 @@ class MolecularGraphEnv(gym.Env, ABC):
             if not frag_a or not frag_b:
                 return Chem.RWMol(get_final_mols(cur_mol))
 
+            # Enumerate up to 24 cross-fragment atom pairs x 3 bond orders
             scored_candidates = []
             pair_count = 0
             for u in frag_a:
@@ -517,6 +655,7 @@ class MolecularGraphEnv(gym.Env, ABC):
             if not scored_candidates:
                 return Chem.RWMol(get_final_mols(cur_mol))
 
+            # Select the highest-QED candidate that also converges under MMFF94 in 3D
             scored_candidates.sort(key=lambda item: item[0], reverse=True)
             chosen = None
             for _, cand in scored_candidates[:8]:
@@ -538,15 +677,23 @@ class MolecularGraphEnv(gym.Env, ABC):
         return cur_mol
 
     def get_num_atoms(self):
+        """Return the number of heavy atoms in the current molecular graph."""
         return self.mol_g.GetNumAtoms()
 
     def get_num_bonds(self):
+        """Return the number of covalent bonds in the current molecular graph."""
         return self.mol_g.GetNumBonds()
 
     def check_chemical_validity(self):
-        """
-        Check full RDKit chemical sanitization.
-        Note: Chem.SanitizeMol returns SanitizeFlags.SANITIZE_NONE (0) on success!
+        """Check full RDKit chemical sanitization and SMILES round-trip validity.
+
+        Note:
+            ``Chem.SanitizeMol`` returns ``SanitizeFlags.SANITIZE_NONE`` (``0``)
+            upon success; comparing directly against ``SANITIZE_NONE`` avoids
+            treating valid molecules as falsy.
+
+        Returns:
+            bool: ``True`` if the molecule sanitizes cleanly and round-trips via SMILES.
         """
         try:
             m = convert_radical_electrons_to_hydrogens(self.mol_g)
@@ -562,15 +709,29 @@ class MolecularGraphEnv(gym.Env, ABC):
             return False
 
     def check_stereo(self):
+        """Check 3D ETKDGv3 embeddability and MMFF94 force-field convergence.
+
+        Caches the resulting heavy-atom 3D coordinates on ``self._cached_pos``
+        when successful.
+
+        Returns:
+            bool: ``True`` if 3D embedding and MMFF94 optimization converge.
+        """
         ok, pos = check_mmff94_3d(self.mol_g)
         if ok:
             self._cached_pos = pos
         return ok
 
     def check_mol_conn(self):
+        """Return the number of disconnected molecular fragments in the current molecule."""
         return len(Chem.GetMolFrags(self.get_final_mol()))
 
     def check_valency(self):
+        """Validate atomic valency constraints using RDKit property sanitization.
+
+        Returns:
+            bool: ``True`` if all atoms obey legal chemical valency rules.
+        """
         try:
             m = copy.deepcopy(self.mol_g)
             m.UpdatePropertyCache(strict=True)
@@ -584,16 +745,32 @@ class MolecularGraphEnv(gym.Env, ABC):
             return False
 
     def get_final_mol(self):
+        """Return a finalized, radical-saturated, sanitized RDKit molecule.
+
+        Falls back to the largest connected fragment via :func:`get_final_mols`
+        if full sanitization encounters errors.
+
+        Returns:
+            Chem.Mol: Sanitized RDKit molecule representing the current state.
+        """
         m = convert_radical_electrons_to_hydrogens(self.mol_g)
         if Chem.SanitizeMol(m, catchErrors=True) != Chem.SanitizeFlags.SANITIZE_NONE:
             m = get_final_mols(m)
         return m
 
     def get_similarity(self, mol=None):
-        """
-        Compute bounded [0, 1] Morgan (radius=2) Tanimoto similarity score relative
-        to `target_sim` and `reference_mol`, avoiding zero-division and negative sqrt.
-        Equals 0.0 when Tanimoto similarity is 0, and 1.0 when curr_sim == target_sim.
+        """Compute bounded ``[0, 1]`` Morgan (radius=2) Tanimoto similarity score.
+
+        Measures closeness of the current Tanimoto coefficient to ``target_sim``
+        while remaining strictly finite: equals ``0.0`` when Tanimoto similarity
+        is ``0``, and ``1.0`` when ``curr_sim == target_sim``.
+
+        Args:
+            mol (Chem.Mol | None): Optional molecule to compare; defaults to
+                :meth:`get_final_mol`.
+
+        Returns:
+            float: Similarity score in ``[0.0, 1.0]`` (or ``0.0`` if no reference is set).
         """
         if self._ref_fp is None or self.target_sim is None:
             return 0.0
@@ -604,6 +781,14 @@ class MolecularGraphEnv(gym.Env, ABC):
         return float(np.clip(1.0 - abs(self.target_sim - curr_sim) / denom, 0.0, 1.0))
 
     def get_observation(self, frame_work="pyg"):
+        """Encode the current molecular graph as a PyG ``Data`` or DGL graph observation.
+
+        Args:
+            frame_work (str): Output graph backend (``"pyg"`` or ``"dgl"``).
+
+        Returns:
+            torch_geometric.data.Data | dgl.DGLGraph: Featurized molecular graph state.
+        """
         data = mol_to_pyg_data(
             self.mol_g,
             allowed_atoms=self.allowed_atoms,
