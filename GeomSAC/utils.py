@@ -1,10 +1,3 @@
-"""Cheminformatics, 3D MMFF94 geometry validation, and graph conversion utilities.
-
-This module provides shared helpers used across both the RL environment
-(`MolGraphEnv.py`) and the graph-encoder pre-training pipeline
-(`train_encoder.py`) so that node and bond representations remain identical.
-"""
-
 import copy
 
 import networkx as nx
