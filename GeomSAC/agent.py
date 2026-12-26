@@ -1,89 +1,249 @@
+import numpy as np
+import torch
+import torch.nn.functional as F
 import torch.optim as optim
 
-from buffer import *
-from neural_networks import *
+try:
+    from .buffer import ReplayBuffer
+    from .neural_networks import (
+         ActionValueNetwork,
+        DEFAULT_CHKPT_DIR,
+        PolicyNetwork,
+        StateValueNetwork,
+    )
+except ImportError:
+    from buffer import ReplayBuffer
+    from neural_networks import (
+        ActionValueNetwork,
+        DEFAULT_CHKPT_DIR,
+        PolicyNetwork,
+        StateValueNetwork,
+    )
 
 
 class SoftActorCriticAgent:
-    def __init__(self, env, state):
-        torch.autograd.set_detect_anomaly(True)
+    """
+    Geometric Multi-Discrete Soft Actor-Critic (Geom-SAC) agent implementing
+    Section III-B, Algorithm 1, and Table 2 hyperparameters of the IEEE Access paper.
+    """
+
+    def __init__(
+        self,
+        env,
+        state,
+        lr=3e-4,
+        gamma=0.99,
+        tau=0.005,
+        batch_size=16,
+        buffer_size=100000,
+        reward_scale=10.0,
+        init_alpha=0.02,
+        target_entropy_ratio=0.35,
+        num_mc_samples=8,
+        warmup_steps=80,
+        chkpt_dir=DEFAULT_CHKPT_DIR,
+        device=None,
+    ):
         self.env = env
-        self.n_actions = sum(env.action_space.nvec)
-        self.action_space = env.action_space.nvec.tolist()
-        self.ac_loss, self.q_loss = [], []
+        self.device = device if device is not None else torch.device(
+            "cuda" if torch.cuda.is_available() else "cpu"
+        )
+        self.action_space = [int(n) for n in env.action_space.nvec.tolist()]
+        self.n_actions = int(sum(self.action_space))
+        self.num_mc_samples = max(2, int(num_mc_samples))
+        self.ac_loss, self.q_loss, self.v_loss, self.alpha_history = [], [], [], []
 
-        self.critic_v = StateValueNetwork(state)
-        self.critic_v_target = StateValueNetwork(state)
-        self.critic_q_1 = ActionValueNetwork(state, self.n_actions)
-        self.critic_q_2 = ActionValueNetwork(state, self.n_actions)
-        self.actor = PolicyNetwork(env, state, self.n_actions)
+        self.critic_v = StateValueNetwork(
+            state, chkpt_dir=chkpt_dir, name="value_geom_sac"
+        ).to(self.device)
+        self.critic_v_target = StateValueNetwork(
+            state, chkpt_dir=chkpt_dir, name="value_target_geom_sac"
+        ).to(self.device)
+        self.critic_q_1 = ActionValueNetwork(
+            state, self.n_actions, chkpt_dir=chkpt_dir, name="critic_q1_geom_sac"
+        ).to(self.device)
+        self.critic_q_2 = ActionValueNetwork(
+            state, self.n_actions, chkpt_dir=chkpt_dir, name="critic_q2_geom_sac"
+        ).to(self.device)
+        self.actor = PolicyNetwork(
+            env, state, self.n_actions, chkpt_dir=chkpt_dir, name="actor_sac"
+        ).to(self.device)
 
-        self.actor_optim = optim.Adam(self.actor.parameters(), lr=3 * 10e-4)  # 0.003
-        self.v_optim = optim.Adam(self.critic_v.parameters(), lr=0.003)
-        self.q1_optim = optim.Adam(self.critic_q_1.parameters(), lr=0.003)
-        self.q2_optim = optim.Adam(self.critic_q_2.parameters(), lr=0.003)
+        # Table 2: Learning rate = 0.0003 (3e-4), Adam optimizer
+        self.actor_optim = optim.Adam(self.actor.parameters(), lr=lr)
+        self.v_optim = optim.Adam(self.critic_v.parameters(), lr=lr)
+        self.q1_optim = optim.Adam(self.critic_q_1.parameters(), lr=lr)
+        self.q2_optim = optim.Adam(self.critic_q_2.parameters(), lr=lr)
 
-        self.gamma = 0.99
-        self.tau = 0.005
-        self.batch_size = 32
-        self.reward_scale = 10
-        self.replay_buffer = ReplayBuffer(self.batch_size)
-        self.update_target(1)
+        # Section III-B.9 & Algorithm 1 Line 16: Automatic entropy temperature tuning
+        max_entropy = float(sum(np.log(n) for n in self.action_space))
+        self.target_entropy = target_entropy_ratio * max_entropy
+        self.log_alpha = torch.tensor(
+            np.log(init_alpha), dtype=torch.float32, device=self.device, requires_grad=True
+        )
+        self.alpha_optim = optim.Adam([self.log_alpha], lr=lr)
+
+        self.gamma = gamma
+        self.tau = tau
+        self.batch_size = batch_size
+        self.warmup_steps = max(batch_size, int(warmup_steps))
+        self.reward_scale = reward_scale
+        self.max_grad_norm = 5.0
+        self.replay_buffer = ReplayBuffer(
+            batch_size=self.batch_size, max_size=buffer_size, device=self.device
+        )
+        self.update_target(1.0)
+
+    @property
+    def alpha(self):
+        return self.log_alpha.exp()
+
+    def encode_action(self, actions):
+        """Encode discrete multi-action indices into a concatenated one-hot vector."""
+        return self.actor.encode_actions_one_hot(actions).squeeze(0)
 
     def select_actions(self, state, reparam=True):
-        self.actor.train()
+        self.actor.eval()
         with torch.no_grad():
-            probabilities, actions, log_p = self.actor.sample(state, self.action_space)
+            state_t = state.to(self.device)
+            probabilities, actions, log_p = self.actor.sample(state_t, self.action_space)
+        self.actor.train()
         return probabilities, actions, log_p
 
+    def remember(self, state, actions, reward, next_state, done):
+        """Store transition (s, one_hot(a), r, s', done) in the replay buffer."""
+        if not isinstance(actions, torch.Tensor):
+            actions_t = torch.as_tensor(actions)
+        else:
+            actions_t = actions.detach().cpu()
+
+        if actions_t.numel() == len(self.action_space):
+            action_vec = self.encode_action(actions_t)
+        elif actions_t.numel() == self.n_actions:
+            action_vec = actions_t.float().view(-1)
+        else:
+            raise ValueError(
+                f"Unexpected action tensor shape {tuple(actions_t.shape)} for action space {self.action_space}"
+            )
+
+        self.replay_buffer.add(
+            (state.view(-1), action_vec.view(-1), reward, next_state.view(-1), done)
+        )
+
     def train(self):
-        if len(self.replay_buffer.replay_buffer) < self.batch_size:
-            return
+        if len(self.replay_buffer) < self.warmup_steps:
+            return None
 
-        samples = self.replay_buffer.sample()
-        states = samples[0]
-        probabilities = samples[1]
-        rewards = samples[2]
-        next_states = samples[3]
-        dones = samples[4]
+        states, actions_one_hot, rewards, next_states, dones = self.replay_buffer.sample()
+        batch_sz = states.size(0)
+        num_mc = self.num_mc_samples
 
-        current_q_1 = self.critic_q_1(states, probabilities)
-        current_q_2 = self.critic_q_2(states, probabilities)
-        current_critic_v = self.critic_v(states)
+        # 1. Twin Q-Critic update: minimize soft Bellman residual (Eq. 15, Alg. 1 Line 14)
+        with torch.no_grad():
+            next_v = self.critic_v_target(next_states)
+            target_q = rewards * self.reward_scale + self.gamma * (1.0 - dones) * next_v
 
-        _, _, log_p = self.actor.sample(states, self.env.action_space.nvec.tolist())
+        current_q_1 = self.critic_q_1(states, actions_one_hot)
+        current_q_2 = self.critic_q_2(states, actions_one_hot)
 
-        target_q = rewards * self.reward_scale + (self.gamma * self.critic_v_target(next_states) * (1 - dones))
-
-        q1_loss = F.mse_loss(current_q_1, target_q.detach())
-        q2_loss = F.mse_loss(current_q_2, target_q.detach())
-        self.q_loss.append((q1_loss, q2_loss))
+        q1_loss = F.mse_loss(current_q_1, target_q)
+        q2_loss = F.mse_loss(current_q_2, target_q)
 
         self.q1_optim.zero_grad()
         q1_loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.critic_q_1.parameters(), self.max_grad_norm)
         self.q1_optim.step()
+
         self.q2_optim.zero_grad()
         q2_loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.critic_q_2.parameters(), self.max_grad_norm)
         self.q2_optim.step()
 
-        q1 = self.critic_q_1(states, probabilities)
-        q2 = self.critic_q_2(states, probabilities)
+        self.q_loss.append((q1_loss.item(), q2_loss.item()))
 
-        predicted_new_q = torch.min(q1, q2)
-        target_critic_v = predicted_new_q - log_p.unsqueeze(1)
-        critic_loss = F.mse_loss(current_critic_v, target_critic_v.detach())
+        # 2. Sample actions from CURRENT policy & compute exact analytical entropy H(pi(.|s))
+        sampled_one_hot, sampled_log_p, entropy = self.actor.evaluate(
+            states, num_samples=num_mc
+        )  # [M, B, n_actions], [M, B], [B]
+
+        with torch.no_grad():
+            states_rep = states.unsqueeze(0).expand(num_mc, batch_sz, -1).reshape(num_mc * batch_sz, -1)
+            actions_rep = sampled_one_hot.reshape(num_mc * batch_sz, -1)
+            q1_pi = self.critic_q_1(states_rep, actions_rep).view(num_mc, batch_sz)
+            q2_pi = self.critic_q_2(states_rep, actions_rep).view(num_mc, batch_sz)
+            min_q_pi = torch.min(q1_pi, q2_pi)  # [M, B]
+
+        alpha = self.alpha.detach()
+
+        # 3. State-Value V(s) update: V(s) -> E_{a~pi}[min Q(s,a)] + alpha * H(pi(.|s)) (Alg. 1 Line 13)
+        current_v = self.critic_v(states)
+        target_v = (min_q_pi.mean(dim=0) + alpha * entropy.detach()).unsqueeze(1)
+        v_loss = F.mse_loss(current_v, target_v.detach())
+
         self.v_optim.zero_grad()
-        critic_loss.backward()
+        v_loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.critic_v.parameters(), self.max_grad_norm)
         self.v_optim.step()
+        self.v_loss.append(v_loss.item())
 
-        actor_loss = (log_p * (log_p - predicted_new_q)).mean()
-        self.ac_loss.append(actor_loss)
+        # 4. Actor update: minimize E_s[ -alpha * H(pi(.|s)) - E_{a~pi}[min Q(s,a)] ] (Eq. 12-14, Alg. 1 Line 15)
+        # Uses exact analytical gradient for entropy and unbiased leave-one-out control-variate estimator for E[Q]
+        loo_baseline = (min_q_pi.sum(dim=0, keepdim=True) - min_q_pi) / (num_mc - 1)
+        advantage = (min_q_pi - loo_baseline).detach()
+        pg_surrogate = -(advantage * sampled_log_p).mean(dim=0)
+        q_expectation = min_q_pi.mean(dim=0).detach()
+
+        actor_loss = (
+            -alpha * entropy - q_expectation + (pg_surrogate - pg_surrogate.detach())
+        ).mean()
 
         self.actor_optim.zero_grad()
         actor_loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
         self.actor_optim.step()
+        self.ac_loss.append(actor_loss.item())
+
+        # 5. Automatic temperature alpha update (Section III-B.9 & Alg. 1 Line 16)
+        alpha_loss = (self.log_alpha * (entropy.detach() - self.target_entropy)).mean()
+        self.alpha_optim.zero_grad()
+        alpha_loss.backward()
+        self.alpha_optim.step()
+        with torch.no_grad():
+            self.log_alpha.clamp_(min=float(np.log(1e-4)), max=float(np.log(0.15)))
+        self.alpha_history.append(self.alpha.item())
+
+        # 6. Polyak soft update for target value network
         self.update_target(self.tau)
 
+        return {
+            "actor_loss": actor_loss.item(),
+            "q1_loss": q1_loss.item(),
+            "q2_loss": q2_loss.item(),
+            "v_loss": v_loss.item(),
+            "alpha": self.alpha.item(),
+        }
+
     def update_target(self, tau):
-        for target_param, param in zip(self.critic_v_target.parameters(), self.critic_v.parameters()):
-            target_param.data.copy_(tau * param.data + (1 - tau) * target_param.data)
+        with torch.no_grad():
+            for target_param, param in zip(
+                self.critic_v_target.parameters(), self.critic_v.parameters()
+            ):
+                target_param.data.copy_(tau * param.data + (1.0 - tau) * target_param.data)
+
+    def save_models(self):
+        self.actor.save_checkpoint()
+        self.critic_v.save_checkpoint()
+        self.critic_v_target.save_checkpoint()
+        self.critic_q_1.save_checkpoint()
+        self.critic_q_2.save_checkpoint()
+
+    def load_models(self):
+        self.actor.load_checkpoint(map_location=self.device)
+        self.critic_v.load_checkpoint(map_location=self.device)
+        self.critic_v_target.load_checkpoint(map_location=self.device)
+        self.critic_q_1.load_checkpoint(map_location=self.device)
+        self.critic_q_2.load_checkpoint(map_location=self.device)
+
+
+# Alias matching the Zenodo archive class name
+GeomSac = SoftActorCriticAgent

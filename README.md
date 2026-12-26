@@ -18,10 +18,42 @@ Here're some of the project's best features:
 
 <h2>🛠️ Installation Steps:</h2>
 
-<p>1. TODO</p>
+<p>1. Clone the repository:</p>
 
+```bash
+git clone https://github.com/Amgad-Abdallah-Mahmoud/Geom-SAC.git
+cd Geom-SAC
 ```
-TODO
+
+<p>2. Create and activate a virtual environment (Python 3.10+ recommended):</p>
+
+```bash
+python -m venv .venv
+source .venv/bin/activate  # On Windows: .venv\Scripts\activate
+```
+
+<p>3. Install the required packages:</p>
+
+```bash
+pip install -r requirements.txt
+```
+
+<p>4. Pre-train the hybrid GATv2 + GIN molecular graph encoder:</p>
+
+```bash
+python GeomSAC/train_encoder.py --epochs 40 --chkpt_dir tmp/GeomSac
+```
+
+<p>To pre-train the encoder on a custom dataset (e.g., ZINC, GEOM, or a target bioactivity CSV for implicit learning):</p>
+
+```bash
+python GeomSAC/train_encoder.py --data_path data/molecules.csv --smiles_col smiles --target_col activity --chkpt_dir tmp/GeomSac
+```
+
+<p>5. Train the Geom-SAC reinforcement learning agent (automatically loads the pre-trained encoder):</p>
+
+```bash
+python GeomSAC/main.py --episodes 5000 --chkpt_dir tmp/GeomSac
 ```
 
 <h2>🍰 Contribution Guidelines:</h2>

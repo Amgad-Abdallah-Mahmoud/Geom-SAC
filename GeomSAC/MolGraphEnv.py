@@ -1,443 +1,622 @@
 import copy
 from abc import ABC
-from itertools import product
 
 import gymnasium as gym
 import numpy as np
-import torch
-from rdkit import Chem
-from rdkit import DataStructs
-from rdkit.Chem import AllChem
-from torch.nn.functional import one_hot
-from torch_geometric.data import Data
-from torch_geometric.utils import scatter
+from rdkit import Chem, DataStructs
+from rdkit.Chem import AllChem, QED, rdFingerprintGenerator
 
-from utils import convert_radical_electrons_to_hydrogens
+try:
+    from .utils import (
+        DEFAULT_ALLOWED_ATOMS,
+        DEFAULT_BOND_TYPES,
+        check_mmff94_3d,
+        convert_radical_electrons_to_hydrogens,
+        get_final_mols,
+        mol_to_pyg_data,
+    )
+except ImportError:
+    from utils import (
+        DEFAULT_ALLOWED_ATOMS,
+        DEFAULT_BOND_TYPES,
+        check_mmff94_3d,
+        convert_radical_electrons_to_hydrogens,
+        get_final_mols,
+        mol_to_pyg_data,
+    )
 
 
 class MolecularGraphEnv(gym.Env, ABC):
-    metadata = {"render.modes": ["human"]}
+    metadata = {"render_modes": ["human"]}
 
-    def __init__(self, mol_g=None, max_atom=35, reward_type="qed", min_action=21, max_action=130,
-                 allowed_atoms=["C", "Cl", "F", "I", "K", "N", "Na", "O", "S", "Br"], reference_mol=None,
-                 target_sim=None, ):
-        super(MolecularGraphEnv, self).__init__()
-        self.mol_g = mol_g
+    def __init__(
+        self,
+        mol_g=None,
+        max_atom=35,
+        reward_type="qed",
+        min_action=21,
+        max_action=130,
+        allowed_atoms=None,
+        reference_mol=None,
+        target_sim=None,
+        max_invalid_ratio=0.4,
+        max_worse_steps=6,
+    ):
+        super().__init__()
+        if allowed_atoms is None:
+            allowed_atoms = list(DEFAULT_ALLOWED_ATOMS)
+
+        self.allowed_atoms = list(allowed_atoms)
+        self.possible_atom_types = np.array(self.allowed_atoms)
+        self.possible_bond_types = np.array(DEFAULT_BOND_TYPES, dtype=object)
+
         self.reward_type = reward_type
-        self.min_action = min_action
-        self.max_action = max_action
-        self.counter = 0
-        self.allowed_atoms = allowed_atoms
-        self.max_atom = max_atom
-        self.invalid_actions = 0
+        self.min_action = int(min_action)
+        self.max_action = int(max_action)
+        self.max_atom = int(max_atom)
+        self.max_invalid_ratio = float(max_invalid_ratio)
+        self.max_worse_steps = int(max_worse_steps)
 
-        self.reward_step = 0
-        self.reward_type = reward_type
-        self.reference_mol = reference_mol
-        self.target_sim = target_sim
-
-        self.possible_atom_types = np.array(allowed_atoms)
-        self.possible_bond_types = np.array(
-            [Chem.rdchem.BondType.SINGLE, Chem.rdchem.BondType.DOUBLE, Chem.rdchem.BondType.TRIPLE,
-             Chem.rdchem.BondType.AROMATIC, ], dtype=object, )
-
-        if type(self.mol_g) == str:
-            self.mol_g = AllChem.MolFromSmiles(self.mol_g)
-            self.total_bonds = len(self.mol_g.GetBonds())
-
-        elif type(self.mol_g) == Chem.rdchem.Mol:
-            self.mol_g = AllChem.RWMol(self.mol_g)
-            self.total_bonds = len(self.mol_g.GetBonds())
-        elif self.mol_g == None:
-            self.total_bonds = 0
+        if mol_g is None:
+            self._init_mol_template = None
+        elif isinstance(mol_g, str):
+            parsed = Chem.MolFromSmiles(mol_g)
+            if parsed is None:
+                raise ValueError(f"Invalid initial SMILES string: {mol_g}")
+            self._init_mol_template = parsed
+        elif isinstance(mol_g, Chem.rdchem.Mol):
+            self._init_mol_template = copy.deepcopy(mol_g)
         else:
-            raise ValueError
+            raise ValueError(f"Unsupported mol_g type: {type(mol_g)}")
+
+        if isinstance(reference_mol, str):
+            reference_mol = Chem.MolFromSmiles(reference_mol)
+        self.reference_mol = copy.deepcopy(reference_mol) if reference_mol is not None else None
+        self.target_sim = float(target_sim) if target_sim is not None else None
+
+        self._fp_gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+        self._ref_fp = (
+            self._fp_gen.GetFingerprint(self.reference_mol)
+            if self.reference_mol is not None
+            else None
+        )
+
+        # MMFF94-compatible organic subset within allowed_atoms for de novo seed initialization
+        self._seed_atom_indices = [
+            idx
+            for idx, sym in enumerate(self.allowed_atoms)
+            if sym in {"C", "N", "O", "S", "F", "Cl", "Br", "I"}
+        ] or [0]
 
         self.action_space = gym.spaces.MultiDiscrete(
-            [len(self.possible_atom_types), self.max_atom, self.max_atom, len(self.possible_bond_types), 4, ])
+            [
+                len(self.possible_atom_types),
+                self.max_atom,
+                self.max_atom,
+                len(self.possible_bond_types),
+                4,
+            ]
+        )
+
+        self.counter = 0
+        self.invalid_actions = 0
+        self.worse_steps = 0
+        self.reward_step = 0.0
         self.stop = False
+        self._cached_pos = None
+        self._best_pos = None
+
+        self.mol_g = self._build_initial_mol()
+        self.total_bonds = self.mol_g.GetNumBonds()
+        self.init_qed = self._safe_qed(self.mol_g)
+        self.prev_qed = self.init_qed
+        self.best_qed = self.init_qed
+        self.best_mol = copy.deepcopy(self.mol_g)
+
+    def _build_initial_mol(self):
+        if self._init_mol_template is not None:
+            mol = Chem.RWMol(copy.deepcopy(self._init_mol_template))
+            mol.UpdatePropertyCache(strict=False)
+            Chem.SanitizeMol(mol, catchErrors=True)
+            return mol
+
+        # Section IV(a): De novo generation starts from a carbon atom connected to a random atom
+        mol = Chem.RWMol()
+        c_symbol = "C" if "C" in self.allowed_atoms else self.allowed_atoms[0]
+        second_idx = int(np.random.choice(self._seed_atom_indices))
+        second_symbol = self.allowed_atoms[second_idx]
+        mol.AddAtom(Chem.Atom(c_symbol))
+        mol.AddAtom(Chem.Atom(second_symbol))
+
+        if second_symbol in {"C", "N", "O", "S"}:
+            bond_choices = [Chem.rdchem.BondType.SINGLE, Chem.rdchem.BondType.DOUBLE]
+            bond_order = bond_choices[int(np.random.randint(len(bond_choices)))]
+        else:
+            bond_order = Chem.rdchem.BondType.SINGLE
+        mol.AddBond(0, 1, order=bond_order)
+        mol.UpdatePropertyCache(strict=False)
+        Chem.SanitizeMol(mol, catchErrors=True)
+        return mol
+
+    def _canonical_smiles(self, mol):
+        try:
+            m = convert_radical_electrons_to_hydrogens(mol)
+            if Chem.SanitizeMol(m, catchErrors=True) != Chem.SanitizeFlags.SANITIZE_NONE:
+                return ""
+            return Chem.MolToSmiles(m, isomericSmiles=True, canonical=True)
+        except Exception:
+            return ""
+
+    def _safe_qed(self, mol):
+        try:
+            m = convert_radical_electrons_to_hydrogens(mol)
+            if Chem.SanitizeMol(m, catchErrors=True) != Chem.SanitizeFlags.SANITIZE_NONE:
+                return 0.0
+            return float(QED.qed(m))
+        except Exception:
+            return 0.0
+
+    def reset(self, frame_work="pyg", seed=None, options=None):
+        if seed is not None:
+            np.random.seed(seed)
+
+        self.mol_g = self._build_initial_mol()
+        self.total_bonds = self.mol_g.GetNumBonds()
+        self.counter = 0
+        self.invalid_actions = 0
+        self.worse_steps = 0
+        self.reward_step = 0.0
+        self.stop = False
+
+        _, pos = check_mmff94_3d(self.mol_g)
+        self._cached_pos = pos
+        self.init_qed = self._safe_qed(self.mol_g)
+        self.prev_qed = self.init_qed
+        self.best_qed = self.init_qed
+        self.best_mol = copy.deepcopy(self.mol_g)
+        self._best_pos = pos
+
+        return self.get_observation(frame_work=frame_work)
 
     def step(self, action):
         info = {}
         mol_old = copy.deepcopy(self.mol_g)
-        mols = []
+        old_pos = self._cached_pos
+        old_smiles = self._canonical_smiles(mol_old)
+        old_n = mol_old.GetNumAtoms()
+        init_num_frags = len(Chem.GetMolFrags(mol_old))
 
-        stopping_cond = (self.counter >= self.max_action or self.invalid_actions > self.max_action)
-        self.stop = True if stopping_cond else False
+        # Per-transition Markovian step reward (never accumulate across steps)
+        reward_step = 0.0
+        illegal_mapped = False
 
-        if self.mol_g.GetNumAtoms() <= self.max_atom:
-            self._add_atom(action[0])
-        if ((self.mol_g.GetNumAtoms() > action[1]) and (self.mol_g.GetNumAtoms() > action[2]) and (
-                action[1] != action[2])):
-            node_id_1, node_id_2 = action[1], action[2]
-        elif ((self.mol_g.GetNumAtoms() > action[1]) and (self.mol_g.GetNumAtoms() < action[2]) and (
-                action[1] != action[2])):
-            node_id_1, node_id_2 = action[1], self.mol_g.GetNumAtoms() - 1
-            self.invalid_actions += 1
-        elif ((self.mol_g.GetNumAtoms() < action[1]) and (self.mol_g.GetNumAtoms() > action[2]) and (
-                action[1] != action[2])):
-            node_id_1, node_id_2 = self.mol_g.GetNumAtoms() - 1, action[2]
-            self.invalid_actions += 1
+        a0 = int(action[0])
+        a1 = int(action[1])
+        a2 = int(action[2])
+        a3 = int(action[3])
+        a4 = int(action[4])
+
+        try:
+            if a4 == 0:
+                # Section III-A.3: Adding a bond (or attaching newly added atom a0)
+                if a1 < old_n and a2 < old_n and a1 != a2:
+                    if self.mol_g.GetBondBetweenAtoms(a1, a2) is None:
+                        self._add_bond(action, a1, a2)
+                    elif old_n < self.max_atom:
+                        self._add_atom(a0)
+                        self._add_bond(action, a1, old_n)
+                    else:
+                        illegal_mapped = True
+                elif (a1 < old_n <= a2 or a2 < old_n <= a1) and old_n < self.max_atom:
+                    anchor = a1 if a1 < old_n else a2
+                    oob = a2 if a1 < old_n else a1
+                    if oob > old_n:
+                        illegal_mapped = True
+                    self._add_atom(a0)
+                    self._add_bond(action, anchor, old_n)
+                else:
+                    illegal_mapped = True
+                    if old_n < self.max_atom and old_n >= 1:
+                        anchor = a1 % old_n
+                        self._add_atom(a0)
+                        self._add_bond(action, anchor, old_n)
+                    elif old_n >= 2:
+                        u = a1 % old_n
+                        v = (a2 if (a2 % old_n) != u else (u + 1)) % old_n
+                        self._add_bond(action, u, v)
+
+            elif a4 == 1:
+                # Section III-A.4: Altering bond type (or creating bond if absent)
+                if a1 < old_n and a2 < old_n and a1 != a2:
+                    node_1, node_2 = a1, a2
+                else:
+                    illegal_mapped = True
+                    if old_n >= 2:
+                        node_1 = min(a1, old_n - 1)
+                        node_2 = a2 if (a2 < old_n and a2 != node_1) else ((node_1 + 1) % old_n)
+                    else:
+                        node_1, node_2 = None, None
+                if node_1 is not None:
+                    self._alter_bond(action, node_1, node_2)
+
+            elif a4 == 2:
+                # Section III-A.5: Removing a bond
+                if a1 < old_n and a2 < old_n and a1 != a2:
+                    node_1, node_2 = a1, a2
+                else:
+                    illegal_mapped = True
+                    if old_n >= 2:
+                        node_1 = min(a1, old_n - 1)
+                        node_2 = a2 if (a2 < old_n and a2 != node_1) else ((node_1 + 1) % old_n)
+                    else:
+                        node_1, node_2 = None, None
+                if node_1 is not None:
+                    removed = self._remove_bond(node_1, node_2)
+                    if not removed:
+                        illegal_mapped = True
+                    else:
+                        self._prune_isolated_atoms()
+
+            elif a4 == 3:
+                # Section III-A.6: Heuristic connection of fragments maximizing QED & 3D validity
+                if len(Chem.GetMolFrags(self.mol_g)) > 1:
+                    self.mol_g = self._connect_mol_frags()
+                elif old_n < self.max_atom:
+                    self._add_atom(a0)
+                    self.mol_g = self._connect_mol_frags()
+                else:
+                    illegal_mapped = True
+        except Exception:
+            illegal_mapped = True
+            self.mol_g = copy.deepcopy(mol_old)
+
+        if illegal_mapped:
+            reward_step -= 0.5 / self.max_action
+
+        # Validate modified molecular graph BEFORE deciding whether to accept or revert
+        no_isolated = (self.mol_g.GetNumAtoms() <= 1) or all(
+            atom.GetDegree() > 0 for atom in self.mol_g.GetAtoms()
+        )
+        curr_num_frags = len(Chem.GetMolFrags(self.mol_g))
+        conn_ok = curr_num_frags <= max(1, init_num_frags)
+        valency_ok = self.check_valency()
+        chem_valid_ok = self.check_chemical_validity()
+
+        if no_isolated and conn_ok and valency_ok and chem_valid_ok:
+            stereo_ok, new_pos = check_mmff94_3d(self.mol_g)
         else:
-            node_id_1, node_id_2 = (self.mol_g.GetNumAtoms() - 2, self.mol_g.GetNumAtoms() - 1,)
-            self.invalid_actions += 1
-        try:
-            if action[4] == 1:
-                self._add_bond(action, node_id_1, node_id_2)
-        except:
-            self.invalid_actions += 1
-            if len(mols) != 0:
-                self.mol_g = mols[np.argmax([Chem.QED.qed(x) for x in mols])]
-            else:
-                self.mol_g = mol_old
-        try:
-            if action[4] == 0:
-                self._connect_mol_frags()
-        except:
-            self.invalid_actions += 1
-            if len(mols) != 0:
-                self.mol_g = mols[np.argmax([Chem.QED.qed(x) for x in mols])]
-            else:
-                self.mol_g = mol_old
-        try:
-            if action[4] == 2:
-                self._alter_bond(action, node_id_1, node_id_2)
-        except:
-            self.invalid_actions += 1
-            if len(mols) != 0:
-                self.mol_g = mols[np.argmax([Chem.QED.qed(x) for x in mols])]
-            else:
-                self.mol_g = mol_old
-        try:
-            if action[4] == 3:
-                self._remove_bond(node_id_1, node_id_2)
+            stereo_ok, new_pos = False, None
 
-        except:
-            self.invalid_actions += 1
-            if len(mols) != 0:
-                self.mol_g = mols[np.argmax([Chem.QED.qed(x) for x in mols])]
-            else:
+        if valency_ok and chem_valid_ok and no_isolated and conn_ok and stereo_ok:
+            new_smiles = self._canonical_smiles(self.mol_g)
+            if new_smiles == "" or new_smiles == old_smiles:
+                # Action resulted in no structural change
                 self.mol_g = mol_old
-        mols.append(self.mol_g)
+                self._cached_pos = old_pos
+                self.invalid_actions += 1
+                reward_step -= 1.0 / self.max_action
+            else:
+                if illegal_mapped:
+                    self.invalid_actions += 1
+                self._cached_pos = new_pos
 
-        if self.check_valency():
-            self.reward_step += 1 / self.max_action
+                # Step validity + valency + MMFF94 3D bonus
+                reward_step += 2.0 / self.max_action
+
+                # Eq. (3) QED step reward + potential-based QED improvement shaping
+                new_qed = self._safe_qed(self.mol_g)
+                qed_term = np.clip(1.5 - np.sqrt(1.0 / (new_qed + 1e-4)), -2.0, 0.5) / 20.0
+                reward_step += float(qed_term) + 0.5 * float(new_qed - self.prev_qed)
+
+                if new_qed < self.prev_qed - 1e-4:
+                    self.worse_steps += 1
+                else:
+                    self.worse_steps = 0
+
+                if new_qed >= self.best_qed:
+                    self.best_qed = new_qed
+                    self.best_mol = copy.deepcopy(self.mol_g)
+                    self._best_pos = new_pos
+                self.prev_qed = new_qed
+
+                # Similarity step reward when biasing toward a reference active molecule
+                if self._ref_fp is not None and self.target_sim is not None:
+                    sim_score = self.get_similarity()
+                    sim_term = np.clip(1.5 - np.sqrt(1.0 / (sim_score + 1e-4)), -2.0, 0.5) / 20.0
+                    reward_step += float(sim_term)
         else:
-            self.reward_step -= 1 / self.max_action
+            # Revert invalid or non-3D-embeddable modification and penalize
             self.mol_g = mol_old
+            self._cached_pos = old_pos
             self.invalid_actions += 1
+            reward_step -= 2.0 / self.max_action
 
-        if self.check_chemical_validity():
-            current_qed = np.sqrt(np.power(Chem.QED.qed(self.mol_g), -1))
-            self.reward_step += (1.5 - current_qed) / 20
+        self.counter += 1
+        self.reward_step = reward_step
 
-        if self.check_stereo():
-            self.reward_step += 1 / self.max_action
-        else:
-            self.reward_step -= 1 / self.max_action
-            self.mol_g = mol_old
-            self.invalid_actions += 1
-        try:
-            if self.reference_mol is not None and self.target_sim is not None:
-                self.reward_step += (1.5 - (np.sqrt(self.get_similarity()) ** -1)) / 20
-        except:
-            self.reward_step -= 1 / self.max_action
+        # Algorithm 1 Line 7 & Section III-A terminal conditions
+        max_invalid = max(1, int(self.max_action * self.max_invalid_ratio))
+        reached_max_steps = self.counter >= self.max_action
+        reached_max_invalid = self.invalid_actions >= max_invalid
+        reached_max_atoms = (
+            self.mol_g.GetNumAtoms() >= self.max_atom
+            and self.counter >= min(self.min_action, self.max_action)
+        )
+        too_many_worse = self.worse_steps >= self.max_worse_steps
 
-        if self.stop or self.counter >= self.max_action:
-            reward_valid = 2
-            reward_qed = 0
-            reward_final = 0
-            reward_geom = 2
+        done = bool(
+            self.stop
+            or reached_max_steps
+            or reached_max_invalid
+            or reached_max_atoms
+            or too_many_worse
+        )
+        self.stop = done
 
-            if not self.check_stereo():
-                reward_geom -= 5
-            try:
-                if self.reference_mol is not None and self.target_sim is not None:
-                    reward_final += (1.5 - (np.sqrt(self.get_similarity()) ** -1)) * 3
-            except:
-                reward_final -= 2
+        if done:
+            # Section III-A: If evolution is early-stopped after consecutive worsening steps,
+            # retain the best 3D-valid molecule evolved along the episode trajectory.
+            if too_many_worse and self.best_mol is not None:
+                self.mol_g = copy.deepcopy(self.best_mol)
+                self._cached_pos = self._best_pos
 
-            if not self.check_chemical_validity():
-                reward_valid -= 5
-            else:
-                # final mol object where any radical electrons are changed to bonds to hydrogen
+            chem_ok = self.check_chemical_validity()
+            val_ok = self.check_valency()
+            geom_ok = self._cached_pos is not None or self.check_stereo()
+
+            reward_valid = 0.5 if (chem_ok and val_ok) else -2.0
+            reward_geom = 0.5 if geom_ok else -2.0
+            reward_qed = 0.0
+            reward_sim = 0.0
+
+            if chem_ok:
                 final_mol = self.get_final_mol()
-                s = Chem.MolToSmiles(final_mol, isomericSmiles=True)
-                final_mol = Chem.MolFromSmiles(s)
+                reward_qed = float(QED.qed(final_mol))
+                if self._ref_fp is not None and self.target_sim is not None:
+                    reward_sim = float(self.get_similarity(mol=final_mol))
 
-                try:
-                    if self.check_stereo():
-                        reward_geom += 2
-                        reward_final += reward_geom
-                    else:
-                        reward_geom -= 1
-                        reward_final += reward_geom
+            valid_step_ratio = max(
+                0.0, 1.0 - (self.invalid_actions / float(max(1, self.counter)))
+            )
+            reward_final = reward_valid + reward_geom
+            if self.reward_type == "qed":
+                # Centered at paper's 0.44 threshold (Section III-A.7) + net improvement over initial scaffold
+                reward_final += 4.0 * (reward_qed - 0.44) + 3.0 * (reward_qed - self.init_qed)
+            if self._ref_fp is not None and self.target_sim is not None:
+                reward_final += 2.0 * (reward_sim - 0.44)
 
-                    if self.check_valency():
-                        reward_valid += 2
-                        reward_final += reward_valid
-                    else:
-                        reward_valid -= 1
-                        reward_final += reward_valid
-                    reward_qed += Chem.QED.qed(final_mol)
-                    if self.reward_type == "qed":
-                        reward_final += reward_qed * 2
-                    else:
-                        print("reward error!")
-                        reward_final = 0
+            if reward_final > 0:
+                reward_final *= 0.4 + 0.6 * valid_step_ratio
+            if reached_max_invalid:
+                reward_final -= 1.0
 
-                except:
-                    print("reward error")
-
-            new = True
-            reward = self.reward_step + reward_valid + reward_final
-
+            reward = float(reward_step + reward_final)
             info["reward_valid"] = reward_valid
             info["reward_qed"] = reward_qed
             info["reward_structure"] = reward_geom
+            info["reward_similarity"] = reward_sim
             info["final_stat"] = reward_final
             info["reward"] = reward
             info["stop"] = self.stop
-
         else:
-            new = False
-            reward = self.reward_step
+            reward = float(reward_step)
 
         ob = self.get_observation()
-
-        self.counter += 1
-        if new:
-            self.counter = 0
-            self.invalid_actions = 0
-            self.reward_step = 0
-        return ob, reward, new, info
-
-    def reset(self, frame_work='pyg'):
-        if self.mol_g is not None:
-            self.mol_g = AllChem.RWMol(self.mol_g)
-
-        if self.mol_g is None:
-            self.mol_g = AllChem.RWMol()
-            self._add_atom(0)
-
-        self.counter = 0
-        self.invalid_actions = 0
-        if frame_work == 'pyg':
-            ob = self.get_observation(frame_work='pyg')
-        if frame_work == 'dgl':
-            ob = self.get_observation(frame_work='dgl')
-        return ob
+        return ob, reward, done, info
 
     def _add_atom(self, atom_id):
-        atom_symbol = self.possible_atom_types[atom_id]
+        atom_symbol = str(self.possible_atom_types[int(atom_id)])
         self.mol_g = Chem.RWMol(self.mol_g)
         self.mol_g.AddAtom(Chem.Atom(atom_symbol))
 
     def _add_bond(self, action, node_id_1, node_id_2):
-        bond_type = self.possible_bond_types[action[3]]
-        bond = self.mol_g.GetBondBetweenAtoms(int(node_id_1), int(node_id_2))
-        if bond:
+        if int(node_id_1) == int(node_id_2):
             return False
-        else:
-            self.mol_g.AddBond(int(node_id_1), int(node_id_2), order=bond_type)
+        bond_type = self.possible_bond_types[int(action[3])]
+        bond = self.mol_g.GetBondBetweenAtoms(int(node_id_1), int(node_id_2))
+        if bond is not None:
+            return False
+        self.mol_g.AddBond(int(node_id_1), int(node_id_2), order=bond_type)
+        return True
 
     def _alter_bond(self, action, node_id_1, node_id_2):
-        bond_type = self.possible_bond_types[action[3]]
+        if int(node_id_1) == int(node_id_2):
+            return False
+        bond_type = self.possible_bond_types[int(action[3])]
         bond = self.mol_g.GetBondBetweenAtoms(int(node_id_1), int(node_id_2))
-        if bond:
+        if bond is not None:
             bond.SetBondType(bond_type)
         else:
             self.mol_g.AddBond(int(node_id_1), int(node_id_2), order=bond_type)
+        return True
 
     def _remove_bond(self, node_id_1, node_id_2):
-        bond = self.mol_g.GetBondBetweenAtoms(int(node_id_1), int(node_id_2))
-        if bond:
-            self.mol_g.RemoveBond(int(node_id_1), int(node_id_2))
-        else:
+        if int(node_id_1) == int(node_id_2):
             return False
+        bond = self.mol_g.GetBondBetweenAtoms(int(node_id_1), int(node_id_2))
+        if bond is not None:
+            self.mol_g.RemoveBond(int(node_id_1), int(node_id_2))
+            return True
+        return False
+
+    def _prune_isolated_atoms(self):
+        """Remove degree-0 isolated single atoms when main graph still has bonded atoms."""
+        if self.mol_g.GetNumAtoms() <= 1:
+            return
+        isolated = sorted(
+            [a.GetIdx() for a in self.mol_g.GetAtoms() if a.GetDegree() == 0],
+            reverse=True,
+        )
+        if 0 < len(isolated) < self.mol_g.GetNumAtoms():
+            rw = Chem.RWMol(self.mol_g)
+            for idx in isolated:
+                rw.RemoveAtom(idx)
+            self.mol_g = rw
 
     def _connect_mol_frags(self):
+        """
+        Connect isolated fragments at open-valence sites to form a single valid,
+        MMFF94-embeddable molecule with maximum QED (Section III-A.6).
+        """
         pt = Chem.GetPeriodicTable()
-        valid_conn = []
-        qed = []
-        mols = []
-        ps = []
-        old_mol = copy.deepcopy(self.mol_g)
-        frags = Chem.GetMolFrags(old_mol)
-        Chem.SanitizeMol(old_mol)
-        for a in old_mol.GetAtoms():
-            if a.GetExplicitValence() < pt.GetDefaultValence(a.GetAtomicNum()):
-                valid_conn.append(a.GetIdx())
-        if len(valid_conn) > 1:
-            for i in valid_conn:
-                for f in frags:
-                    if i in f:
-                        ps.append(str(i))
-                    else:
-                        ps.append("s")
-        else:
-            pass
-        ps = " ".join(ps).split(" s s ")
-        ps = [x.replace("s", "").split() for x in ps]
-        ps = list(product(*ps))
-        if len(frags) < 1:
-            for i in ps:
-                node_1 = int(i[0])
-                node_2 = int(i[1])
-                for k in self.possible_bond_types:
-                    try:
-                        n = copy.deepcopy(old_mol)
-                        n.AddBond(node_1, node_2, order=k)
-                        m3 = Chem.AddHs(n, addCoords=True)
-                        AllChem.EmbedMolecule(m3)
-                        AllChem.MMFFOptimizeMolecule(m3, maxIters=2000)
-                        qed.append(Chem.QED.qed(n))
-                        mols.append(n)
-                    except:
-                        pass
-        if len(qed) != 0:
-            mol_idx = np.argmax(qed)
-            mol = mols[mol_idx]
-        elif len(frags) < 1:
-            mol = get_final_mols(old_mol)
-        else:
-            mol = self.mol_g
-        Chem.SanitizeMol(mol)
-        return mol
+        cur_mol = Chem.RWMol(copy.deepcopy(self.mol_g))
+        cur_mol.UpdatePropertyCache(strict=False)
+        frags = Chem.GetMolFrags(cur_mol)
+        if len(frags) <= 1:
+            return cur_mol
+
+        candidate_bonds = [
+            Chem.rdchem.BondType.SINGLE,
+            Chem.rdchem.BondType.DOUBLE,
+            Chem.rdchem.BondType.TRIPLE,
+        ]
+
+        while len(frags) > 1:
+            cur_mol.UpdatePropertyCache(strict=False)
+            open_atoms = set()
+            for atom in cur_mol.GetAtoms():
+                default_val = pt.GetDefaultValence(atom.GetAtomicNum())
+                max_val = max(pt.GetValenceList(atom.GetAtomicNum()))
+                target_val = max(default_val, max_val)
+                if hasattr(Chem, "ValenceType"):
+                    exp_val = atom.GetValence(Chem.ValenceType.EXPLICIT)
+                else:
+                    exp_val = atom.GetExplicitValence()
+                if exp_val < target_val:
+                    open_atoms.add(atom.GetIdx())
+
+            frag_a = [idx for idx in frags[0] if idx in open_atoms]
+            frag_b = [idx for idx in frags[1] if idx in open_atoms]
+            if not frag_a or not frag_b:
+                return Chem.RWMol(get_final_mols(cur_mol))
+
+            scored_candidates = []
+            pair_count = 0
+            for u in frag_a:
+                for v in frag_b:
+                    if pair_count >= 24:
+                        break
+                    pair_count += 1
+                    for bt in candidate_bonds:
+                        cand = Chem.RWMol(copy.deepcopy(cur_mol))
+                        cand.AddBond(int(u), int(v), order=bt)
+                        if (
+                            Chem.SanitizeMol(cand, catchErrors=True)
+                            == Chem.SanitizeFlags.SANITIZE_NONE
+                        ):
+                            try:
+                                cand_full = convert_radical_electrons_to_hydrogens(cand)
+                                Chem.SanitizeMol(cand_full, catchErrors=True)
+                                q_val = float(QED.qed(cand_full))
+                                scored_candidates.append((q_val, cand))
+                            except Exception:
+                                continue
+                if pair_count >= 24:
+                    break
+
+            if not scored_candidates:
+                return Chem.RWMol(get_final_mols(cur_mol))
+
+            scored_candidates.sort(key=lambda item: item[0], reverse=True)
+            chosen = None
+            for _, cand in scored_candidates[:8]:
+                if len(Chem.GetMolFrags(cand)) == 1:
+                    ok, _ = check_mmff94_3d(cand)
+                    if ok:
+                        chosen = cand
+                        break
+                else:
+                    chosen = cand
+                    break
+
+            if chosen is None:
+                chosen = scored_candidates[0][1]
+            cur_mol = chosen
+            frags = Chem.GetMolFrags(cur_mol)
+
+        Chem.SanitizeMol(cur_mol, catchErrors=True)
+        return cur_mol
 
     def get_num_atoms(self):
-        return len(self.mol_g.GetNumAtoms())
+        return self.mol_g.GetNumAtoms()
 
     def get_num_bonds(self):
-        return len(self.mol_g.GetNumBonds())
+        return self.mol_g.GetNumBonds()
 
     def check_chemical_validity(self):
+        """
+        Check full RDKit chemical sanitization.
+        Note: Chem.SanitizeMol returns SanitizeFlags.SANITIZE_NONE (0) on success!
+        """
         try:
-            s = Chem.MolToSmiles(self.mol_g, isomericSmiles=True)
-            m = Chem.MolFromSmiles(s)
-        except:
-            return False
-
-        if m is None:
-            return False
-        else:
-            try:
-                if Chem.SanitizeMol(m):
-                    return True
-                else:
-                    return False
-            except:
+            m = convert_radical_electrons_to_hydrogens(self.mol_g)
+            if m.GetNumAtoms() == 0:
                 return False
+            res = Chem.SanitizeMol(m, catchErrors=True)
+            if res != Chem.SanitizeFlags.SANITIZE_NONE:
+                return False
+            s = Chem.MolToSmiles(m, isomericSmiles=True)
+            parsed = Chem.MolFromSmiles(s)
+            return parsed is not None and parsed.GetNumAtoms() > 0
+        except Exception:
+            return False
 
     def check_stereo(self):
-        m = copy.deepcopy(self.mol_g)
-        rw = Chem.RWMol(m)
-        stereo_state = False
-        try:
-            Chem.SanitizeMol(rw)
-            m3 = Chem.AddHs(rw)
-            AllChem.EmbedMolecule(m3)
-            if AllChem.MMFFOptimizeMolecule(m3) == 0:
-                stereo_state = True
-            else:
-                stereo_state = False
-        except:
-            stereo_state = False
-        return stereo_state
+        ok, pos = check_mmff94_3d(self.mol_g)
+        if ok:
+            self._cached_pos = pos
+        return ok
 
     def check_mol_conn(self):
         return len(Chem.GetMolFrags(self.get_final_mol()))
 
     def check_valency(self):
         try:
-            Chem.SanitizeMol(self.mol_g, sanitizeOps=Chem.SanitizeFlags.SANITIZE_PROPERTIES)
-            return True
-        except ValueError:
+            m = copy.deepcopy(self.mol_g)
+            m.UpdatePropertyCache(strict=True)
+            res = Chem.SanitizeMol(
+                m,
+                sanitizeOps=Chem.SanitizeFlags.SANITIZE_PROPERTIES,
+                catchErrors=True,
+            )
+            return res == Chem.SanitizeFlags.SANITIZE_NONE
+        except Exception:
             return False
 
     def get_final_mol(self):
         m = convert_radical_electrons_to_hydrogens(self.mol_g)
-        Chem.SanitizeMol(m)
+        if Chem.SanitizeMol(m, catchErrors=True) != Chem.SanitizeFlags.SANITIZE_NONE:
+            m = get_final_mols(m)
         return m
 
-    def get_similarity(self):
-        n = copy.deepcopy(self.reference_mol)
-        m = copy.deepcopy(self.mol_g)
+    def get_similarity(self, mol=None):
+        """
+        Compute bounded [0, 1] Morgan (radius=2) Tanimoto similarity score relative
+        to `target_sim` and `reference_mol`, avoiding zero-division and negative sqrt.
+        Equals 0.0 when Tanimoto similarity is 0, and 1.0 when curr_sim == target_sim.
+        """
+        if self._ref_fp is None or self.target_sim is None:
+            return 0.0
+        target_mol = mol if mol is not None else self.get_final_mol()
+        fp_m = self._fp_gen.GetFingerprint(target_mol)
+        curr_sim = float(DataStructs.TanimotoSimilarity(self._ref_fp, fp_m))
+        denom = max(self.target_sim, curr_sim, 1e-6)
+        return float(np.clip(1.0 - abs(self.target_sim - curr_sim) / denom, 0.0, 1.0))
 
-        fp_n = AllChem.GetMorganFingerprint(n, radius=2)
-        fp_m = AllChem.GetMorganFingerprint(m, radius=2)
-        curr_sim = DataStructs.TanimotoSimilarity(fp_n, fp_m)
+    def get_observation(self, frame_work="pyg"):
+        data = mol_to_pyg_data(
+            self.mol_g,
+            allowed_atoms=self.allowed_atoms,
+            possible_bond_types=self.possible_bond_types,
+            cached_pos=self._cached_pos,
+            compute_3d=(self._cached_pos is None),
+        )
+        if frame_work == "dgl":
+            import dgl
 
-        return 1 - np.sqrt(abs(self.target_sim - curr_sim) / (self.target_sim + curr_sim) ** 2)
-
-    def get_observation(self, frame_work='pyg'):
-        mol_ob = copy.deepcopy(self.mol_g)
-
-        atom_types = self.possible_atom_types.tolist()
-        types = dict(zip(atom_types, [x for x in range(len(atom_types))]))
-        bonds = dict(zip(self.possible_bond_types[:4], range(len(self.possible_bond_types[:4]))))
-
-        N = mol_ob.GetNumAtoms()
-
-        type_idx = []
-        atomic_number = []
-        aromatic = []
-        sp = []
-        sp2 = []
-        sp3 = []
-        num_hs = []
-        atom_degree = []
-
-        for atom in mol_ob.GetAtoms():
-            type_idx.append(types[atom.GetSymbol()])
-            atomic_number.append(atom.GetAtomicNum())
-            aromatic.append(1 if atom.GetIsAromatic() else 0)
-            hybridization = atom.GetHybridization()
-            sp.append(1 if hybridization == Chem.rdchem.HybridizationType.SP else 0)
-            sp2.append(1 if hybridization == Chem.rdchem.HybridizationType.SP2 else 0)
-            sp3.append(1 if hybridization == Chem.rdchem.HybridizationType.SP3 else 0)
-            atom_degree.append(Chem.rdchem.Atom.GetDegree(atom))
-
-        z = torch.tensor(atomic_number, dtype=torch.long)
-
-        try:
-            m3 = copy.deepcopy(mol_ob)
-            m3 = Chem.AddHs(mol_ob, addCoords=True)
-            AllChem.EmbedMolecule(m3)
-            AllChem.MMFFOptimizeMolecule(m3)
-            conf = m3.GetConformer()
-            pos = conf.GetPositions()
-            pos = torch.tensor(pos, dtype=torch.float)
-        except:
-            self.stop = True
-
-        row, col, edge_type = [], [], []
-        for bond in mol_ob.GetBonds():
-            start, end = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
-            row += [start, end]
-            col += [end, start]
-            edge_type += 2 * [bonds[bond.GetBondType()]]
-
-        edge_index = torch.tensor([row, col], dtype=torch.long)
-        edge_type = torch.tensor(edge_type, dtype=torch.long)
-        edge_attr = one_hot(edge_type, num_classes=len(self.possible_bond_types))
-
-        perm = (edge_index[0] * N + edge_index[1]).argsort()
-        edge_index = edge_index[:, perm]
-        edge_attr = edge_attr[perm]
-
-        row, col = edge_index
-        hs = (z == 1).to(torch.float)
-        num_hs = scatter(hs[row], col, dim_size=N, reduce="sum").tolist()
-
-        x1 = one_hot(torch.tensor(type_idx), num_classes=len(types))
-        x2 = (torch.tensor([atomic_number, aromatic, sp, sp2, sp3, num_hs, atom_degree],
-                           dtype=torch.float, ).t().contiguous())
-        x = torch.cat([x1, x2], dim=-1)
-        if frame_work == 'dgl':
-            ob = dgl.graph((row, col))
-            ob.ndata["x"] = x
-            ob.edata["edge_attr"] = edge_attr
-        if frame_work == 'pyg':
-            ob = Data(x=x, edge_index=edge_index, edge_attr=edge_attr)
-        return ob
+            row, col = data.edge_index
+            ob = dgl.graph((row, col), num_nodes=data.x.size(0))
+            ob.ndata["x"] = data.x
+            ob.edata["edge_attr"] = data.edge_attr
+            return ob
+        return data
