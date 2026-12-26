@@ -1,15 +1,3 @@
-"""Neural network architectures for Geom-SAC.
-
-Contains:
-- :class:`GraphEncoder`: Hybrid 8-head GATv2 + GIN molecular graph encoder
-  with global add pooling readout (Section III-B.1, Eqs. 4-11).
-- :class:`StateValueNetwork`: State-value critic :math:`V_\\psi(s)` (Section III-B.3).
-- :class:`ActionValueNetwork`: Twin action-value critics :math:`Q_{\\theta_i}(s, a)`.
-- :class:`PolicyNetwork`: Factored multi-categorical actor :math:`\\pi_\\phi(a|s)`
-  supporting multi-discrete sampling, one-hot encoding, and exact analytical
-  Shannon entropy computation (Section III-B.4-5, Eq. 14).
-"""
-
 import os
 
 import torch
