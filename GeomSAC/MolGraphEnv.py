@@ -1,13 +1,3 @@
-"""Molecular Graph Markov Decision Process (MDP) environment for Geom-SAC.
-
-Implements the Gymnasium-compatible molecular generation and lead-optimization
-environment described in Section III-A of the *IEEE Access* paper, supporting:
-- Multi-discrete graph modification actions ``(a0, a1, a2, a3, a4)``.
-- Strict RDKit valency, chemical sanitization, and 3D MMFF94 embeddability checks.
-- QED reward shaping (Eq. 3) and optional radius-2 Morgan Tanimoto similarity
-  biasing toward a reference active compound.
-"""
-
 import copy
 from abc import ABC
 
