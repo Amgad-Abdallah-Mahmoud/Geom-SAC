@@ -1,5 +1,3 @@
-"""Experience replay buffer for off-policy Multi-Discrete Soft Actor-Critic."""
-
 import random
 from collections import deque
 
@@ -7,7 +5,7 @@ import torch
 
 
 class ReplayBuffer:
-    """Fixed-capacity FIFO replay buffer storing encoded MDP transitions.
+    """FIFO replay buffer.
 
     Each stored transition is a detached CPU tuple ``(state, action, reward,
     next_state, done)``, where ``state`` and ``next_state`` are graph embeddings
