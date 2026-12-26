@@ -1,11 +1,3 @@
-"""Multi-Discrete Soft Actor-Critic (Geom-SAC) agent implementation.
-
-Implements Section III-B, Algorithm 1, and Table 2 hyperparameters of the
-*IEEE Access* paper, including twin Q-critics, a target-smoothed state-value
-critic, exact analytical multi-categorical entropy regularization, unbiased
-leave-one-out policy gradient updates, and automatic entropy temperature tuning.
-"""
-
 import numpy as np
 import torch
 import torch.nn.functional as F
