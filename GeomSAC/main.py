@@ -1,11 +1,3 @@
-"""Main reinforcement learning training entry point for Geom-SAC.
-
-Loads a pre-trained hybrid GATv2 + GIN :class:`GraphEncoder` once (or
-automatically runs :func:`train_graph_encoder` if no checkpoint exists),
-freezes it for stationary state encoding, and trains a persistent
-:class:`SoftActorCriticAgent` across episodes on :class:`MolecularGraphEnv`.
-"""
-
 import argparse
 import os
 
